@@ -5,12 +5,38 @@ use anyhow::Context as _;
 #[cfg(not(target_family = "wasm"))]
 use gpui_util::ResultExt;
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::TextureFormat;
 
+thread_local! {
+    // Weak only: a strong clone parked in a thread-local outlives the platform's
+    // Wayland connection and drops wgpu's GLES EGL instance after wl_display is gone.
+    static CURRENT_WGPU_CONTEXT: std::cell::RefCell<Option<Weak<WgpuContextInner>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Publish the context of the renderer created on this thread so the application
+/// can clone it. Called by `WgpuRenderer::new`.
+pub fn note_wgpu_context(context: &WgpuContext) {
+    CURRENT_WGPU_CONTEXT.with(|slot| *slot.borrow_mut() = Some(Arc::downgrade(&context.0)));
+}
+
+/// The GPU context last created on this thread, if any.
+pub fn wgpu_context() -> Option<WgpuContext> {
+    CURRENT_WGPU_CONTEXT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(WgpuContext)
+    })
+}
+
 #[derive(Clone)]
-pub struct WgpuContext {
+pub struct WgpuContext(Arc<WgpuContextInner>);
+
+pub struct WgpuContextInner {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: Arc<wgpu::Device>,
@@ -19,6 +45,14 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
+}
+
+impl Deref for WgpuContext {
+    type Target = WgpuContextInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 /// Errors reported by wgpu's device-wide callbacks.
@@ -310,7 +344,7 @@ impl WgpuContext {
         );
         let backend = WgpuBackend::Native(adapter.get_info().backend);
 
-        Self {
+        Self(Arc::new(WgpuContextInner {
             instance,
             adapter,
             device: Arc::new(device),
@@ -319,7 +353,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
-        }
+        }))
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -421,7 +455,7 @@ impl WgpuContext {
             device.limits(),
         );
 
-        let context = Self {
+        let context = Self(Arc::new(WgpuContextInner {
             instance,
             adapter,
             device: Arc::new(device),
@@ -430,7 +464,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
-        };
+        }));
         Ok(PreparedWebGraphics { context, surface })
     }
 

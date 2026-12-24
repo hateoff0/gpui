@@ -348,6 +348,7 @@ impl WgpuRenderer {
             )?),
         };
 
+        crate::note_wgpu_context(context);
         let atlas = Arc::new(WgpuAtlas::from_context(context));
 
         Self::new_internal(
