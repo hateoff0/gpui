@@ -1172,6 +1172,10 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    /// Handle of a texture registered in the renderer's external texture registry.
+    /// Linux/Windows spike seam: see `gpui_renderer_wgpu::WgpuContext::register_external_texture`.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub texture_id: u64,
 }
 
 impl From<PaintSurface> for Primitive {

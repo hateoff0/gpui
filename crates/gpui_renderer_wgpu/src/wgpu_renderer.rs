@@ -1,4 +1,4 @@
-use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+use crate::{CompositorGpuHint, DeviceErrorState, ExternalTextures, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
@@ -133,6 +133,7 @@ struct WgpuPipelines {
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
+    rgba_surface: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
 }
 
@@ -176,6 +177,7 @@ struct WgpuBindGroupLayouts {
     path_tiles: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
+    rgba_surface: wgpu::BindGroupLayout,
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -204,6 +206,7 @@ struct WgpuResources {
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
+    external_textures: Arc<ExternalTextures>,
 }
 
 struct CachedTextureBindGroup {
@@ -677,12 +680,47 @@ impl WgpuRendererCore {
             ],
         });
 
+        let rgba_surface = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rgba_surface_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<SurfaceParams>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
         WgpuBindGroupLayouts {
             globals,
             instances,
             path_tiles,
             texture,
             surfaces,
+            rgba_surface,
         }
     }
 
@@ -984,6 +1022,23 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let rgba_surface = create_pipeline(
+            "rgba_surface",
+            "vs_rgba_surface",
+            "fs_rgba_surface",
+            &layouts.globals,
+            &layouts.rgba_surface,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(wgpu::ColorTargetState {
+                format: surface_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            false,
+            &shader_module,
+        );
+
         WgpuPipelines {
             quads,
             opaque_quads,
@@ -994,6 +1049,7 @@ impl WgpuRendererCore {
             subpixel_sprites,
             poly_sprites,
             surfaces,
+            rgba_surface,
             premultiplied_alpha,
         }
     }
@@ -1289,6 +1345,7 @@ impl WgpuRendererCore {
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
+                external_textures: context.external_textures(),
             },
             atlas,
             gamma_offset,
@@ -1558,9 +1615,9 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Surfaces(range) => {
+                        self.draw_surfaces(scene, range, &mut pass);
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -1719,6 +1776,68 @@ impl WgpuRendererCore {
                     bind_group,
                 },
             );
+        }
+    }
+
+    /// Draw externally owned textures (`PaintSurface`) from the shared registry.
+    /// A missing id is skipped with a warning; it is not a device error.
+    fn draw_surfaces(
+        &self,
+        scene: &Scene,
+        range: Range<usize>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let resources = self.resources();
+        for surface in &scene.surfaces[range] {
+            let Some(view) = resources.external_textures.view(surface.texture_id) else {
+                log::warn!(
+                    "external texture {} is not registered; skipping surface",
+                    surface.texture_id
+                );
+                continue;
+            };
+            let params = SurfaceParams {
+                bounds: surface.bounds.into(),
+                content_mask: surface.content_mask.bounds.into(),
+            };
+            let uniform_size = std::mem::size_of::<SurfaceParams>() as u64;
+            let buffer = resources.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rgba_surface_params"),
+                size: uniform_size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            resources
+                .queue
+                .write_buffer(&buffer, 0, bytemuck::bytes_of(&params));
+            let bind_group = resources.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rgba_surface_bind_group"),
+                layout: &resources.bind_group_layouts.rgba_surface,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &buffer,
+                            offset: 0,
+                            size: NonZeroU64::new(uniform_size),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                    },
+                ],
+            });
+            pass.set_pipeline(&resources.pipelines.rgba_surface);
+            pass.set_bind_group(1, &bind_group, &[]);
+            pass.draw(0..4, 0..1);
         }
     }
 

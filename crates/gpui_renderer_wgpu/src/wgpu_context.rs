@@ -4,11 +4,78 @@ use crate::{WgpuRenderer, WgpuSurfaceConfig};
 use anyhow::Context as _;
 #[cfg(not(target_family = "wasm"))]
 use gpui_util::ResultExt;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use wgpu::TextureFormat;
+
+/// Registry of externally owned textures painted through `PaintSurface`.
+///
+/// The producer (the Wayland server thread) keeps the `wgpu::Texture` alive and
+/// registers it here; the renderer looks up a `TextureView` by id when drawing
+/// `PrimitiveBatch::Surfaces`. Ids start at 1; 0 is never valid.
+pub struct ExternalTextures {
+    next_id: AtomicU64,
+    views: RwLock<HashMap<u64, wgpu::TextureView>>,
+}
+
+impl ExternalTextures {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            views: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Validate and register `texture`, returning its new id.
+    pub fn register(
+        &self,
+        device: &wgpu::Device,
+        texture: &wgpu::Texture,
+    ) -> anyhow::Result<u64> {
+        let format = texture.format();
+        anyhow::ensure!(
+            matches!(
+                format,
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+            ),
+            "external texture format {format:?} is not Rgba8Unorm/Bgra8Unorm"
+        );
+        anyhow::ensure!(
+            texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING),
+            "external texture must have TEXTURE_BINDING usage"
+        );
+        let max = device.limits().max_texture_dimension_2d;
+        anyhow::ensure!(
+            texture.width() > 0 && texture.height() > 0,
+            "external texture has zero extent"
+        );
+        anyhow::ensure!(
+            texture.width() <= max && texture.height() <= max,
+            "external texture {}x{} exceeds the device maximum {max}",
+            texture.width(),
+            texture.height()
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.views.write().insert(id, view);
+        Ok(id)
+    }
+
+    pub fn unregister(&self, id: u64) -> bool {
+        self.views.write().remove(&id).is_some()
+    }
+
+    pub fn view(&self, id: u64) -> Option<wgpu::TextureView> {
+        self.views.read().get(&id).cloned()
+    }
+
+    pub fn len(&self) -> usize {
+        self.views.read().len()
+    }
+}
 
 thread_local! {
     // Weak only: a strong clone parked in a thread-local outlives the platform's
@@ -18,7 +85,8 @@ thread_local! {
 }
 
 /// Publish the context of the renderer created on this thread so the application
-/// can clone it. Called by `WgpuRenderer::new`.
+/// (and the spike's Wayland server thread, via a clone) can register external
+/// textures. Called by `WgpuRenderer::new`.
 pub fn note_wgpu_context(context: &WgpuContext) {
     CURRENT_WGPU_CONTEXT.with(|slot| *slot.borrow_mut() = Some(Arc::downgrade(&context.0)));
 }
@@ -45,6 +113,7 @@ pub struct WgpuContextInner {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
+    external_textures: Arc<ExternalTextures>,
 }
 
 impl Deref for WgpuContext {
@@ -353,7 +422,26 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            external_textures: Arc::new(ExternalTextures::new()),
         }))
+    }
+
+    /// Register an externally owned texture for `Window::paint_surface`.
+    pub fn register_external_texture(&self, texture: &wgpu::Texture) -> anyhow::Result<u64> {
+        self.external_textures.register(&self.device, texture)
+    }
+
+    pub fn unregister_external_texture(&self, id: u64) -> bool {
+        self.external_textures.unregister(id)
+    }
+
+    pub fn external_texture_view(&self, id: u64) -> Option<wgpu::TextureView> {
+        self.external_textures.view(id)
+    }
+
+    /// Shared registry handle; cheap to clone and `Send + Sync`.
+    pub fn external_textures(&self) -> Arc<ExternalTextures> {
+        Arc::clone(&self.external_textures)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -464,6 +552,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            external_textures: Arc::new(ExternalTextures::new()),
         }));
         Ok(PreparedWebGraphics { context, surface })
     }

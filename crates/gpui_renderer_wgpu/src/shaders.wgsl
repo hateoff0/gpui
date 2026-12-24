@@ -1505,3 +1505,30 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
 
     return ycbcr_to_RGB * y_cb_cr;
 }
+
+// --- rgba surface (external texture, Linux spike seam) --- //
+
+@group(1) @binding(0) var<uniform> rgba_surface_locals: SurfaceParams;
+@group(1) @binding(1) var t_rgba_surface: texture_2d<f32>;
+@group(1) @binding(2) var s_rgba_surface: sampler;
+
+struct RgbaSurfaceVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) texture_position: vec2<f32>,
+}
+
+@vertex
+fn vs_rgba_surface(@builtin(vertex_index) vertex_id: u32) -> RgbaSurfaceVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+
+    var out = RgbaSurfaceVarying();
+    let clipped = clip_to_mask(unit_vertex, rgba_surface_locals.bounds, rgba_surface_locals.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    out.texture_position = clipped.unit_vertex;
+    return out;
+}
+
+@fragment
+fn fs_rgba_surface(input: RgbaSurfaceVarying) -> @location(0) vec4<f32> {
+    return textureSampleLevel(t_rgba_surface, s_rgba_surface, input.texture_position, 0.0);
+}
