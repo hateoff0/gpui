@@ -1286,6 +1286,17 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// A raw physical key press or release as reported by the platform (evdev keycode on Linux).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawKeyEvent {
+    /// Linux evdev keycode (Wayland `key`; XKB keycode = evdev + 8).
+    pub keycode: u32,
+    /// True for a press, false for a release.
+    pub pressed: bool,
+    /// Platform timestamp in milliseconds; origin is undefined by the protocol.
+    pub time: u32,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
@@ -1494,6 +1505,17 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
+
+    /// Captures the pointer (pointer lock) while `capture` is true; releasing unlocks it.
+    fn set_cursor_capture(&self, _capture: bool) {}
+    /// Whether the pointer capture requested by `set_cursor_capture(true)` is currently granted.
+    fn is_cursor_captured(&self) -> bool {
+        false
+    }
+    /// Registers a callback receiving raw relative pointer motion deltas.
+    fn on_relative_motion(&self, _callback: Box<dyn FnMut(f32, f32)>) {}
+    /// Registers a callback receiving raw physical key events alongside normal key input.
+    fn on_raw_key(&self, _callback: Box<dyn FnMut(RawKeyEvent)>) {}
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 

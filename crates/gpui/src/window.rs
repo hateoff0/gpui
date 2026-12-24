@@ -17,7 +17,7 @@ use crate::{
     Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
     MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
+    PromptButton, PromptLevel, Quad, RawKeyEvent, Render, RenderGlyphParams, RenderImage, RenderImageParams,
     RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
     SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
     SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
@@ -7679,6 +7679,26 @@ impl Window {
     /// Focus the current window and bring it to the foreground at the platform level.
     pub fn activate_window(&self) {
         self.platform_window.activate();
+    }
+
+    /// Captures or releases the pointer (pointer lock) on platforms that support it.
+    pub fn set_cursor_capture(&self, capture: bool) {
+        self.platform_window.set_cursor_capture(capture);
+    }
+
+    /// Whether the pointer capture requested by `set_cursor_capture(true)` is currently granted.
+    pub fn is_cursor_captured(&self) -> bool {
+        self.platform_window.is_cursor_captured()
+    }
+
+    /// Registers a callback receiving raw relative pointer motion deltas.
+    pub fn on_relative_motion(&self, callback: impl FnMut(f32, f32) + 'static) {
+        self.platform_window.on_relative_motion(Box::new(callback));
+    }
+
+    /// Registers a callback receiving raw physical key events (evdev keycode on Linux).
+    pub fn on_raw_key(&self, callback: impl FnMut(RawKeyEvent) + 'static) {
+        self.platform_window.on_raw_key(Box::new(callback));
     }
 
     /// Requests that the operating system draw attention to this window.

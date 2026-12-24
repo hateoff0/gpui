@@ -35,11 +35,15 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
+use super::client::{
+    is_pointer_locked, set_pointer_capture, set_raw_key_callback, set_relative_motion_callback,
+};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
+    PromptLevel, RawKeyEvent, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
+    WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
     WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
@@ -2020,6 +2024,26 @@ impl PlatformWindow for WaylandWindow {
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
         self.0.callbacks.borrow_mut().input = Some(callback);
+    }
+
+    fn set_cursor_capture(&self, capture: bool) {
+        let state = self.0.state.borrow();
+        set_pointer_capture(&state.client, &state.surface, capture);
+    }
+
+    fn is_cursor_captured(&self) -> bool {
+        let state = self.0.state.borrow();
+        is_pointer_locked(&state.client)
+    }
+
+    fn on_relative_motion(&self, callback: Box<dyn FnMut(f32, f32)>) {
+        let client = self.0.state.borrow().client.clone();
+        set_relative_motion_callback(&client, callback);
+    }
+
+    fn on_raw_key(&self, callback: Box<dyn FnMut(RawKeyEvent)>) {
+        let client = self.0.state.borrow().client.clone();
+        set_raw_key_callback(&client, callback);
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {

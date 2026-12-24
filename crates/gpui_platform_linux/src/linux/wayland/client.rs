@@ -44,6 +44,12 @@ use wayland_client::{
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
 };
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
+};
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
 };
@@ -106,7 +112,8 @@ use gpui::{
     FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
+    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
+    RawKeyEvent, ScrollDelta,
     ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
     WindowParams, point, px, size,
 };
@@ -261,6 +268,8 @@ pub struct Globals {
         Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
     pub text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     pub gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
+    pub pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+    pub relative_pointer_manager: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     pub dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
     pub executor: ForegroundExecutor,
@@ -312,6 +321,8 @@ impl Globals {
             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
+            pointer_constraints: globals.bind(&qh, 1..=1, ()).ok(),
+            relative_pointer_manager: globals.bind(&qh, 1..=1, ()).ok(),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
             executor,
@@ -364,6 +375,11 @@ pub(crate) struct WaylandClientState {
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
+    relative_pointer: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
+    locked_pointer: Option<zwp_locked_pointer_v1::ZwpLockedPointerV1>,
+    pointer_locked: bool,
+    relative_motion_cb: Option<Box<dyn FnMut(f32, f32)>>,
+    raw_key_cb: Option<Box<dyn FnMut(RawKeyEvent)>>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -903,6 +919,13 @@ impl Drop for WaylandConnection {
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
         }
+        if let Some(relative_pointer) = state.relative_pointer.take() {
+            relative_pointer.destroy();
+        }
+        if let Some(locked_pointer) = state.locked_pointer.take() {
+            locked_pointer.destroy();
+        }
+        state.pointer_locked = false;
         if let Some(cursor_shape_device) = &state.cursor_shape_device {
             cursor_shape_device.destroy();
         }
@@ -1070,6 +1093,11 @@ impl WaylandConnection {
             compositor_gpu,
             wl_seat: seat,
             wl_pointer: None,
+            relative_pointer: None,
+            locked_pointer: None,
+            pointer_locked: false,
+            relative_motion_cb: None,
+            raw_key_cb: None,
             wl_keyboard: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
@@ -1702,6 +1730,8 @@ delegate_noop!(WaylandClientStatePtr: ignore zwp_text_input_manager_v3::ZwpTextI
 delegate_noop!(WaylandClientStatePtr: ignore org_kde_kwin_blur::OrgKdeKwinBlur);
 delegate_noop!(WaylandClientStatePtr: ignore wp_viewporter::WpViewporter);
 delegate_noop!(WaylandClientStatePtr: ignore wp_viewport::WpViewport);
+delegate_noop!(WaylandClientStatePtr: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
+delegate_noop!(WaylandClientStatePtr: ignore zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
 
 impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
     fn event(
@@ -2025,7 +2055,19 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                 if let Some(wl_pointer) = &state.wl_pointer {
                     wl_pointer.release();
                 }
+                if let Some(relative_pointer) = state.relative_pointer.take() {
+                    relative_pointer.destroy();
+                }
+                if let Some(locked_pointer) = state.locked_pointer.take() {
+                    locked_pointer.destroy();
+                }
+                state.pointer_locked = false;
 
+                state.relative_pointer = state
+                    .globals
+                    .relative_pointer_manager
+                    .as_ref()
+                    .map(|manager| manager.get_relative_pointer(&pointer, qh, ()));
                 state.wl_pointer = Some(pointer);
             }
         }
@@ -2145,8 +2187,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 serial,
                 key,
                 state: WEnum::Value(key_state),
-                ..
+                time,
             } => {
+                if let Some(cb) = state.raw_key_cb.as_mut() {
+                    cb(RawKeyEvent {
+                        keycode: key,
+                        pressed: key_state == wl_keyboard::KeyState::Pressed,
+                        time,
+                    });
+                }
                 if key_state == wl_keyboard::KeyState::Pressed {
                     let focused_surface = state
                         .keyboard_focused_window
@@ -3221,6 +3270,103 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,
     ) {
+    }
+}
+
+// --- Spike patch: pointer capture, relative motion and raw key tap --------
+
+pub(crate) fn set_pointer_capture(
+    client: &WaylandClientStatePtr,
+    surface: &wl_surface::WlSurface,
+    capture: bool,
+) {
+    let client_rc = client.get_client();
+    let mut state = client_rc.borrow_mut();
+    if capture {
+        if state.locked_pointer.is_some() {
+            return;
+        }
+        let Some(constraints) = state.globals.pointer_constraints.clone() else {
+            eprintln!("GPUI-PLATFORM: pointer capture unavailable (no wp_pointer_constraints_v1)");
+            return;
+        };
+        let Some(pointer) = state.wl_pointer.clone() else {
+            eprintln!("GPUI-PLATFORM: pointer capture unavailable (no wl_pointer)");
+            return;
+        };
+        let qh = state.globals.qh.clone();
+        let locked = constraints.lock_pointer(
+            surface,
+            &pointer,
+            None,
+            zwp_pointer_constraints_v1::Lifetime::Persistent,
+            &qh,
+            (),
+        );
+        state.pointer_locked = false;
+        state.locked_pointer = Some(locked);
+        eprintln!("GPUI-PLATFORM: pointer capture requested (lock_pointer sent)");
+    } else if let Some(locked) = state.locked_pointer.take() {
+        locked.destroy();
+        state.pointer_locked = false;
+        eprintln!("GPUI-PLATFORM: pointer capture released");
+    }
+}
+
+pub(crate) fn is_pointer_locked(client: &WaylandClientStatePtr) -> bool {
+    client.get_client().borrow().pointer_locked
+}
+
+pub(crate) fn set_relative_motion_callback(
+    client: &WaylandClientStatePtr,
+    callback: Box<dyn FnMut(f32, f32)>,
+) {
+    client.get_client().borrow_mut().relative_motion_cb = Some(callback);
+}
+
+pub(crate) fn set_raw_key_callback(client: &WaylandClientStatePtr, callback: Box<dyn FnMut(RawKeyEvent)>) {
+    client.get_client().borrow_mut().raw_key_cb = Some(callback);
+}
+
+impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &zwp_relative_pointer_v1::ZwpRelativePointerV1,
+        event: <zwp_relative_pointer_v1::ZwpRelativePointerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event {
+            let cb = this.get_client().borrow_mut().relative_motion_cb.take();
+            if let Some(mut cb) = cb {
+                cb(dx as f32, dy as f32);
+                this.get_client().borrow_mut().relative_motion_cb = Some(cb);
+            }
+        }
+    }
+}
+
+impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
+        event: <zwp_locked_pointer_v1::ZwpLockedPointerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_locked_pointer_v1::Event::Locked => {
+                this.get_client().borrow_mut().pointer_locked = true;
+                eprintln!("GPUI-PLATFORM: pointer locked");
+            }
+            zwp_locked_pointer_v1::Event::Unlocked => {
+                this.get_client().borrow_mut().pointer_locked = false;
+                eprintln!("GPUI-PLATFORM: pointer unlocked");
+            }
+            _ => {}
+        }
     }
 }
 

@@ -1513,6 +1513,12 @@ impl App {
         self.platform.is_cursor_visible()
     }
 
+    /// Hides the cursor until the mouse moves, through the same platform path
+    /// used when typing or dispatching a consumed key action.
+    pub fn hide_cursor_until_mouse_moves(&self) {
+        self.platform.hide_cursor_until_mouse_moves();
+    }
+
     /// Returns whether non-essential animations (e.g. loading spinners) should
     /// be rendered in a static state instead of animating.
     pub fn reduce_motion(&self) -> bool {
