@@ -7,8 +7,8 @@ use gpui_util::ResultExt;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use wgpu::TextureFormat;
 
 /// Registry of externally owned textures painted through `PaintSurface`.
@@ -30,11 +30,7 @@ impl ExternalTextures {
     }
 
     /// Validate and register `texture`, returning its new id.
-    pub fn register(
-        &self,
-        device: &wgpu::Device,
-        texture: &wgpu::Texture,
-    ) -> anyhow::Result<u64> {
+    pub fn register(&self, device: &wgpu::Device, texture: &wgpu::Texture) -> anyhow::Result<u64> {
         let format = texture.format();
         anyhow::ensure!(
             matches!(
@@ -44,7 +40,9 @@ impl ExternalTextures {
             "external texture format {format:?} is not Rgba8Unorm/Bgra8Unorm"
         );
         anyhow::ensure!(
-            texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING),
+            texture
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING),
             "external texture must have TEXTURE_BINDING usage"
         );
         let max = device.limits().max_texture_dimension_2d;

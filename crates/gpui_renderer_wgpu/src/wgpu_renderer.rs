@@ -1781,12 +1781,7 @@ impl WgpuRendererCore {
 
     /// Draw externally owned textures (`PaintSurface`) from the shared registry.
     /// A missing id is skipped with a warning; it is not a device error.
-    fn draw_surfaces(
-        &self,
-        scene: &Scene,
-        range: Range<usize>,
-        pass: &mut wgpu::RenderPass<'_>,
-    ) {
+    fn draw_surfaces(&self, scene: &Scene, range: Range<usize>, pass: &mut wgpu::RenderPass<'_>) {
         if range.is_empty() {
             return;
         }
@@ -1813,28 +1808,30 @@ impl WgpuRendererCore {
             resources
                 .queue
                 .write_buffer(&buffer, 0, bytemuck::bytes_of(&params));
-            let bind_group = resources.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rgba_surface_bind_group"),
-                layout: &resources.bind_group_layouts.rgba_surface,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &buffer,
-                            offset: 0,
-                            size: NonZeroU64::new(uniform_size),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
-                    },
-                ],
-            });
+            let bind_group = resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("rgba_surface_bind_group"),
+                    layout: &resources.bind_group_layouts.rgba_surface,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &buffer,
+                                offset: 0,
+                                size: NonZeroU64::new(uniform_size),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                        },
+                    ],
+                });
             pass.set_pipeline(&resources.pipelines.rgba_surface);
             pass.set_bind_group(1, &bind_group, &[]);
             pass.draw(0..4, 0..1);
